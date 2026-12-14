@@ -32,7 +32,7 @@ _director_progress: contextvars.ContextVar = contextvars.ContextVar(
     "director_progress", default=None
 )
 
-from lib import h3_enhancements, continuum, video_labels, video_upscale, native_continuation, motion_long, face_crop
+from lib import h3_enhancements, continuum, video_labels, video_upscale, video_resize, native_continuation, motion_long, face_crop
 from lib import local_quality
 from lib import h3_acceleration, render_control, diagnostics
 from lib import motionbricks
@@ -505,6 +505,25 @@ def resolve_size(aspect: str, quality: str = "736") -> tuple[int, int]:
     short = min(base_w, base_h) or 1
     scale = target / short
     return snap32(base_w * scale), snap32(base_h * scale)
+
+
+def _original_frame_size(first_frame: Optional[str], quality: str) -> Optional[tuple[int, int]]:
+    """Size that keeps the start image's own proportions; the quality sets the short edge."""
+    if not first_frame or Path(first_frame).name != first_frame:
+        return None
+    path = REFS / first_frame if (REFS / first_frame).is_file() else COMFY_INPUT / first_frame
+    if not path.is_file():
+        return None
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        im = ImageOps.exif_transpose(im)
+        iw, ih = im.size
+    if iw <= 0 or ih <= 0:
+        return None
+    target = QUALITY_SHORT_EDGE.get(normalize_quality(quality), 736)
+    if iw >= ih:
+        return snap32(target * iw / ih), snap32(target)
+    return snap32(target), snap32(target * ih / iw)
 
 
 def _normalize_post_pass(raw: Any) -> str:
@@ -3058,7 +3077,18 @@ async def generate(body: GenerateBody):
         )
     if continue_aspect:
         body.aspect = continue_aspect
-    w, h = resolve_size(body.aspect, body.quality)
+    original_size = None
+    if body.aspect == "original":
+        # Keep the start image's proportions. The job still records the nearest
+        # preset as its aspect so every other code path keeps a valid label.
+        original_size = _original_frame_size(first_frame, body.quality)
+        if original_size:
+            ratio = original_size[0] / original_size[1]
+            body.aspect = min(ASPECT_PRESETS, key=lambda key: abs(math.log(ratio / (
+                ASPECT_PRESETS[key][0] / ASPECT_PRESETS[key][1]))))
+        else:
+            body.aspect = "16:9"
+    w, h = original_size or resolve_size(body.aspect, body.quality)
     seed = body.seed if body.seed >= 0 else int(time.time() * 1000) % (2**53)
     steps = body.steps if body.steps and body.steps > 0 else 20
     sampler = body.sampler or "res_multistep"
@@ -8870,6 +8900,62 @@ async def upscale_clip(clip_id: str, body: UpscaleBody):
     return job
 
 
+class ResizeBody(BaseModel):
+    width: int
+    height: int
+    fit: str = "pad"
+
+
+@app.post("/api/clips/{clip_id}/resize")
+async def resize_clip(clip_id: str, body: ResizeBody):
+    source = _clip_record(clip_id)
+    if not source:
+        raise HTTPException(404, "Clip not found")
+    if source.get("status", "done") != "done":
+        raise HTTPException(409, "The video render must finish first")
+    try:
+        width, height, fit = video_resize.validate(body.width, body.height, body.fit)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    now = time.time()
+    job = {
+        "id": str(uuid.uuid4()),
+        "status": "queued",
+        "prompt": f"Resize · {width}×{height} · {fit}",
+        "duration": max(1, int(source.get("duration") or 5)),
+        "aspect": source.get("aspect") or "16:9",
+        "quality": source.get("quality") or "hd",
+        "width": width,
+        "height": height,
+        "seed": int(source.get("seed") or 0),
+        "steps": 1,
+        "sampler": "resize",
+        "scheduler": "resize",
+        "progress": 0,
+        "progress_label": "queued",
+        "error": None,
+        "output": None,
+        "created_at": now,
+        "mode": "resize",
+        "lane": source.get("lane") or "scene",
+        "silent_audio": False,
+        "purpose": "resize",
+        "resize_source_id": clip_id,
+        "resize_fit": fit,
+        "scene_title": source.get("scene_title"),
+        "film_id": source.get("film_id"),
+        "shot_id": source.get("shot_id"),
+        "shot_index": source.get("shot_index"),
+    }
+    job["download_name"] = video_download_name(job, item_id=job["id"])
+    async with _lock:
+        _jobs.append(job)
+        _save_jobs()
+    _ensure_queue_loop()
+    slog.info("clip resize queued", source=clip_id[:8], id=job["id"][:8], size=f"{width}x{height}", fit=fit)
+    return job
+
+
 @app.post("/api/h3-enhancements")
 async def h3_enhancements_set(body: dict[str, Any]):
     if not isinstance(body.get("refmod_enabled"), bool):
@@ -10963,6 +11049,60 @@ async def _run_upscale_job(job: dict):
             pass
 
 
+async def _run_resize_job(job: dict):
+    """Resize an existing gallery clip to an exact size with ffmpeg (no H3 sampling)."""
+    job["status"] = "running"
+    job["error"] = None
+    if not job.get("started_at"):
+        job["started_at"] = time.time()
+    job["progress"] = 5
+    job["progress_label"] = "resizing"
+    _save_jobs()
+    source = _clip_record(job.get("resize_source_id") or "")
+    if not source:
+        raise RuntimeError("Resize source clip not found")
+    src_path = await _ensure_job_video(source)
+    dest = CLIPS / f"{job['id']}.mp4"
+    cmd = video_resize.build_cmd(
+        video_resize.ffmpeg_exe(), src_path, dest, int(job["width"]), int(job["height"]),
+        job.get("resize_fit") or "pad",
+    )
+    await asyncio.to_thread(video_resize.run, cmd)
+    job["progress"] = 90
+    job["progress_label"] = "saving"
+    _save_jobs()
+    try:
+        info = await asyncio.to_thread(video_labels.probe, dest)
+        if info.get("width"):
+            job["width"] = int(info["width"])
+        if info.get("height"):
+            job["height"] = int(info["height"])
+        if info.get("duration"):
+            job["duration"] = max(1, round(float(info["duration"])))
+    except Exception:
+        pass
+    job["output"] = {
+        "filename": dest.name,
+        "subfolder": "",
+        "type": "output",
+        "url": f"/api/clips/{job['id']}/video",
+    }
+    job["local_path"] = str(dest)
+    job["download_name"] = video_download_name(job, item_id=job["id"])
+    try:
+        await _prepare_last_frame(job, upload=True)
+    except Exception as e:
+        job["last_frame_error"] = str(e)[-300:]
+    job["status"] = "done"
+    job["progress"] = 100
+    job["progress_label"] = "done"
+    job["done_at"] = time.time()
+    _save_jobs()
+    _archive_job_to_gallery(job)
+    await _notify_job(job, "done")
+    slog.info_job(job, "resize done", fit=job.get("resize_fit"))
+
+
 async def _run_job(job: dict):
     # Keep future repeats independent of subsequent global acceleration changes.
     job.setdefault('acceleration_settings', h3_acceleration.load_settings())
@@ -11009,6 +11149,9 @@ async def _run_job_impl(job: dict):
         return
     if (job.get("mode") or "").lower() == "upscale":
         await _run_upscale_job(job)
+        return
+    if (job.get("mode") or "").lower() == "resize":
+        await _run_resize_job(job)
         return
     job["status"] = "running"
     job["error"] = None

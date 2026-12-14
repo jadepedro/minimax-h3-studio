@@ -185,6 +185,7 @@
             <button type="button" class="chip" data-aspect="1:1">1:1</button>
             <button type="button" class="chip" data-aspect="21:9">21:9</button>
             <button type="button" class="chip" data-aspect="4:3">4:3</button>
+            <button type="button" class="chip" data-aspect="original" title="Usa la proporción de la imagen inicial (solo image-to-video)">Original</button>
           </div>
           <label id="scene-quality-label">Kalite / çözünürlük (H3 ×32)</label>
           <div class="chips" id="quality-chips">
@@ -654,6 +655,7 @@
         <button type="button" class="cta hidden" id="btn-open-prompt" title="Bu videonun üretim prompt’u" data-i18n-title="ui.btn-open-prompt.title">Prompt</button>
         <button type="button" class="btn-secondary" id="btn-video-labels" data-i18n="labels.open" disabled>Labels</button>
         <button type="button" class="btn-secondary" id="btn-video-upscale" data-i18n="upscale.open" disabled>Upscale</button>
+        <button type="button" class="btn-secondary" id="btn-video-resize" disabled>Redimensionar</button>
       </div>
       <div class="prod-info" id="prod-info">
         <div class="prod-main">
@@ -2073,6 +2075,7 @@
   <script src="/static/build-planner.js?v=1"></script>
   <script src="/static/video-labels.js?v=1"></script>
   <script src="/static/video-upscale.js?v=3"></script>
+  <script src="/static/video-resize.js?v=1"></script>
   <script src="/static/motion-sketch.js?v=6"></script>
   <script src="/static/motion-robot.js?v=9"></script>
   <script src="/static/game-sprites.js?v=accel1"></script>

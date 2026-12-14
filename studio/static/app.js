@@ -1392,7 +1392,7 @@
   }
 
   function setAspect(a) {
-    const allowed = ["16:9", "9:16", "1:1", "21:9", "4:3"];
+    const allowed = ["16:9", "9:16", "1:1", "21:9", "4:3", "original"];
     const v = allowed.includes(a) ? a : "16:9";
     state.aspect = v;
     document.querySelectorAll("#aspect-chips .chip").forEach((b) => {
@@ -1434,7 +1434,9 @@
       b.textContent = qualityChipLabel(b.dataset.q, aspect);
     });
     const [w, h] = resolveSize(aspect, v);
-    const hintTxt = `${w}×${h} · H3 (×32)`;
+    const hintTxt = aspect === "original"
+      ? `Original (de la imagen) · ${Math.min(w, h)}p · H3 (×32)`
+      : `${w}×${h} · H3 (×32)`;
     const hint = $("quality-hint");
     if (hint) hint.textContent = hintTxt;
     const hintCont = $("quality-hint-cont");
@@ -1523,6 +1525,7 @@
   function setNewVideoInput(mode) {
     const input = mode === "i2v" ? "i2v" : "t2v";
     state.newVideoInput = input;
+    autosaveProductionSettings();
     document.querySelectorAll("#new-video-input-chips .chip").forEach((btn) => {
       btn.classList.toggle("on", btn.dataset.newinput === input);
     });
@@ -1554,6 +1557,7 @@
       };
       grid.appendChild(card);
     });
+    autosaveProductionSettings();
   }
 
   async function uploadRefFiles(fileList, kind) {
@@ -2007,6 +2011,7 @@
       if (which === "first") state.firstFrameName = null;
       else state.lastFrameName = null;
       onFilePickListEmpty(gridId, list);
+      autosaveProductionSettings();
     };
     if (which === "first") state.firstFrameName = data.name;
     else state.lastFrameName = data.name;
@@ -2016,6 +2021,7 @@
       () => (which === "first" ? "First" : "Last"),
       onFrameListChange
     );
+    autosaveProductionSettings();
   }
 
   async function uploadSingleFrame(file, which) {
@@ -6534,6 +6540,7 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
     $("btn-download")?.setAttribute("href", "#");
     state.playerCleared = true;
     state.selectedJobId = null;
+    autosaveProductionSettings();
     document.dispatchEvent(new CustomEvent('h3-player-clip', {detail:null}));
     setClipPrompt("");
     if (!quiet) tToast("toast.playerClosed");
@@ -8653,6 +8660,7 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
       ta.rows = 2;
       ta.oninput = () => {
         item.text = ta.value;
+        autosaveProductionSettings();
       };
       const rm = document.createElement("button");
       rm.type = "button";
@@ -8668,6 +8676,7 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
       ol.appendChild(li);
     });
     $("batch-empty")?.classList.toggle("hidden", state.queueItems.length > 0);
+    autosaveProductionSettings();
   }
 
   const PRODUCTION_LS_KEY = "h3_production_v1";
@@ -8699,6 +8708,13 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
         text: (x.text || "").trim(),
       })),
       refImageSize: state.refImageSize || "match",
+      refImages: (state.refImages || []).map(({ name, filename, url }) => ({ name, filename, url })),
+      faceImages: (state.faceImages || []).map(({ name, filename, url }) => ({ name, filename, url })),
+      continueImages: (state.continueImages || []).map(({ name, filename, url }) => ({ name, filename, url })),
+      firstFrameName: state.firstFrameName || null,
+      lastFrameName: state.lastFrameName || null,
+      newVideoInput: state.newVideoInput || "t2v",
+      selectedJobId: state.playerCleared ? null : (state.selectedJobId || null),
     };
   }
 
@@ -8748,6 +8764,25 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
     state.continueSourceManual = false;
     if (snap.produceMode) setProduceMode(snap.produceMode);
     if (snap.refImageSize) state.refImageSize = snap.refImageSize;
+    const validRef = (x) => !!(x && x.name && x.url);
+    if (Array.isArray(snap.refImages)) {
+      state.refImages = snap.refImages.filter(validRef);
+      renderRefThumbs("ref");
+    }
+    if (Array.isArray(snap.faceImages)) {
+      state.faceImages = snap.faceImages.filter(validRef);
+      renderRefThumbs("face");
+    }
+    if (Array.isArray(snap.continueImages)) {
+      state.continueImages = snap.continueImages.filter(validRef);
+      renderRefThumbs("continue");
+    }
+    // Start/last frames are files kept by the server under /api/refs/<name>.
+    const frameInfo = (name) => ({ name, filename: name, url: `/api/refs/${name}` });
+    if (snap.firstFrameName) applySingleFrame(frameInfo(snap.firstFrameName), "first");
+    if (snap.lastFrameName) applySingleFrame(frameInfo(snap.lastFrameName), "last");
+    if (snap.newVideoInput) setNewVideoInput(snap.newVideoInput);
+    state.pendingSelectedJobId = snap.selectedJobId || null;
     syncProjectChips();
     setQuality(state.quality);
     if (!quiet) {
@@ -9114,6 +9149,7 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
   function selectJob(job, { play = true, quiet = false, autoplay = false } = {}) {
     state.selectedJobId = job.id;
     state.playerCleared = false;
+    autosaveProductionSettings();
     const meta = jobProductionMeta(job);
     setClipPrompt(job.prompt || "", meta, job.seed);
     if (play && job.output?.url) {
@@ -11955,9 +11991,13 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
   // AkiFactory koprusu uretim baslarken /api/production'i okur; secimler sunucuya da yazilsin.
   // saveProduction() kullanilmaz: o, ekrani yeniden doldurup continueFrom'u sifirlar.
   let productionSettingsTimer = null;
+  // Stays false until the saved session has been restored on startup, so the
+  // empty boot state can never overwrite it.
+  let productionReady = false;
   function autosaveProductionSettings() {
     clearTimeout(productionSettingsTimer);
     productionSettingsTimer = setTimeout(() => {
+      if (!productionReady) return;
       const snap = collectProductionState();
       snap.saved_at = Date.now() / 1000;
       persistProductionLocal(snap);
@@ -11967,6 +12007,22 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
         body: JSON.stringify(snap),
       }).catch(() => {});
     }, 800);
+  }
+  async function restoreProductionOnBoot() {
+    try {
+      await loadProduction({ quiet: true, force: true });
+      const jobId = state.pendingSelectedJobId;
+      state.pendingSelectedJobId = null;
+      if (jobId) {
+        await refreshJobs(true);
+        const job = (state.jobs || []).find((j) => j.id === jobId);
+        if (job?.output?.url) selectJob(job, { play: true, quiet: true });
+      }
+    } catch {
+      /* nothing saved or unreadable: start empty */
+    } finally {
+      productionReady = true;
+    }
   }
   document.addEventListener("click", (e) => {
     if (e.target.closest?.("#dur-chips, #dur-chips-cont, #quality-chips, #quality-chips-cont, #aspect-chips")) {
@@ -13400,6 +13456,7 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
     await useClipAsContinue(job);
   });
 
+  $("prompt")?.addEventListener("input", autosaveProductionSettings);
   $("btn-batch-add")?.addEventListener("click", () => addPromptFromScene());
   $("prompt")?.addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
@@ -14771,7 +14828,8 @@ async function pullCinemaLibraryAsset(kind, libraryId) {
   // picker wait for that request: a missing/older settings endpoint used to
   // leave the otherwise healthy local LoRA list permanently blank.
   void loadStudioSettings();
-  void loadLoras();
+  // Restore the saved session once LoRAs are listed (the LoRA choice needs its option).
+  Promise.resolve(loadLoras()).finally(restoreProductionOnBoot);
   setTimeout(() => void loadLoras(), 1200);
   syncDirectorDockHeight();
   window.addEventListener("resize", syncDirectorDockHeight);
